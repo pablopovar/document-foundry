@@ -1,0 +1,26 @@
+services:
+  document-foundry:
+    build:
+      context: .
+    image: document-foundry:local
+    restart: unless-stopped
+    user: "${DOCUMENT_FOUNDRY_UID:-1000}:${DOCUMENT_FOUNDRY_GID:-1000}"
+    environment:
+      DOCUMENT_FOUNDRY_DATA_ROOT: /app/data
+      DOCUMENT_FOUNDRY_MAX_UPLOAD_BYTES: "${DOCUMENT_FOUNDRY_MAX_UPLOAD_BYTES:-104857600}"
+    ports:
+      - "3500:3500"
+    volumes:
+      - ./data:/app/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen("http://127.0.0.1:3500/health", timeout=3).read()
+      interval: 5s
+      timeout: 4s
+      retries: 20
+      start_period: 10s
