@@ -4,6 +4,38 @@ Standalone document intake, validation, extraction, cleaning, and Markdown produ
 
 The first working path is PDF to Markdown. It also accepts DOCX, HTML, Markdown, and plain text.
 
+## Website crawling
+
+The non-persistent system-to-system crawl endpoint accepts a website URL and returns a ZIP corpus. The temporary crawl directory is removed after the response completes.
+
+```bash
+curl -sS \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com/","max_pages":50,"max_depth":5}' \
+  -o example-com-document-foundry-corpus.zip \
+  http://127.0.0.1:3500/v1/crawl
+```
+
+The returned corpus contains:
+
+```text
+markdown/
+├── corpus-sitemap.md
+├── ecosystem-map.md
+└── pages/*.md
+sources/
+├── discovery/*
+└── pages/*.html
+ecosystem/
+├── discovery.json
+└── link-graph.json
+crawl-manifest.json
+```
+
+The crawler preserves headings, lists, tables, internal and external Markdown links, and raw HTML sources. It maps inbound and outbound document relationships and generates a corpus sitemap even when the domain publishes no sitemap.
+
+Discovery probes include `robots.txt`, common sitemap locations and sitemap declarations, `llms.txt`, `llms-full.txt`, `ai.txt`, `/.well-known/ai.txt`, and `/.well-known/security.txt`. Emerging files are retained and reported without assuming a single standardized meaning.
+
 ## Dashboard
 
 The dashboard provides persistent folders. Each folder separates documents into:
@@ -32,6 +64,7 @@ The first startup creates a persistent **Inbox** folder. Existing jobs from the 
 ## API
 
 ```text
+POST   /v1/crawl
 GET    /v1/folders
 POST   /v1/folders
 GET    /v1/folders/{folder_id}

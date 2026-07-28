@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from . import __version__
 from .dashboard import DASHBOARD_HTML
+from .website_crawler import router as website_crawler_router
 
 DATA_ROOT = Path(os.getenv("DOCUMENT_FOUNDRY_DATA_ROOT", "./data")).resolve()
 MAX_UPLOAD_BYTES = int(os.getenv("DOCUMENT_FOUNDRY_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
@@ -36,6 +37,8 @@ app = FastAPI(
     version=__version__,
     description="Document intake, validation, extraction, cleaning, and Markdown production.",
 )
+app.include_router(website_crawler_router)
+
 
 
 class FolderPayload(BaseModel):
