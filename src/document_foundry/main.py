@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import html
 import json
+import mimetypes
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,8 +20,8 @@ from uuid import uuid4
 
 from bs4 import BeautifulSoup
 from docx import Document
-from fastapi import FastAPI, File, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from starlette.background import BackgroundTask
 from markdownify import markdownify
 from pydantic import BaseModel, Field
@@ -31,6 +35,10 @@ MAX_UPLOAD_BYTES = int(os.getenv("DOCUMENT_FOUNDRY_MAX_UPLOAD_BYTES", str(100 * 
 SUPPORTED = {".pdf", ".docx", ".html", ".htm", ".md", ".markdown", ".txt"}
 DEFAULT_FOLDER_ID = "inbox"
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+SUPERUSER_PASSWORD = os.getenv("DOCUMENT_FOUNDRY_SUPERUSER_PASSWORD", "").strip()
+SUPERUSER_SESSION_SECONDS = int(os.getenv("DOCUMENT_FOUNDRY_SUPERUSER_SESSION_SECONDS", "28800"))
+SUPERUSER_COOKIE = "document_foundry_superuser"
+SUPERUSER_SESSIONS: dict[str, float] = {}
 
 app = FastAPI(
     title="Nerdo's Document Foundry",
@@ -45,6 +53,10 @@ class FolderPayload(BaseModel):
     name: str = Field(min_length=1, max_length=120)
 
 
+class SuperuserLoginPayload(BaseModel):
+    password: str = Field(min_length=1, max_length=1024)
+
+
 FolderState = Literal["all", "unprocessed", "processed"]
 
 
@@ -56,6 +68,32 @@ def validate_id(value: str, label: str) -> str:
     if not ID_PATTERN.fullmatch(value):
         raise HTTPException(status_code=400, detail=f"Invalid {label}")
     return value
+
+
+def append_audit(event: str, **details: object) -> None:
+    path = DATA_ROOT / "audit" / "events.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {"timestamp": now(), "event": event, **details}
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def is_superuser(request: Request) -> bool:
+    token = request.cookies.get(SUPERUSER_COOKIE)
+    if not token:
+        return False
+    expires_at = SUPERUSER_SESSIONS.get(token)
+    if expires_at is None:
+        return False
+    if expires_at <= time.time():
+        SUPERUSER_SESSIONS.pop(token, None)
+        return False
+    return True
+
+
+def require_superuser(request: Request) -> None:
+    if not is_superuser(request):
+        raise HTTPException(status_code=403, detail="Superuser access required")
 
 
 def folders_root() -> Path:
@@ -107,6 +145,7 @@ def create_folder_record(name: str, folder_id: str | None = None) -> dict:
             "name": cleaned,
             "created_at": timestamp,
             "updated_at": timestamp,
+            "archived_at": None,
         }
     )
 
@@ -139,6 +178,13 @@ def ensure_storage_layout() -> None:
 
     for metadata in folders_root().glob("*/folder.json"):
         folder_id = metadata.parent.name
+        try:
+            folder = json.loads(metadata.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if "archived_at" not in folder:
+            folder["archived_at"] = None
+            write_json(metadata, folder)
         jobs = folder_jobs_root(folder_id)
         for job_path in jobs.glob("*/job.json"):
             try:
@@ -220,21 +266,65 @@ def folder_summary(folder: dict) -> dict:
     processed = sum(job.get("status") == "complete" for job in jobs)
     return {
         **folder,
+        "archived": bool(folder.get("archived_at")),
         "document_count": len(jobs),
         "unprocessed_count": len(jobs) - processed,
         "processed_count": processed,
     }
 
 
-def list_folder_summaries() -> list[dict]:
+def list_folder_summaries(include_archived: bool = False) -> list[dict]:
     records: list[dict] = []
     for path in folders_root().glob("*/folder.json"):
         try:
-            records.append(folder_summary(json.loads(path.read_text(encoding="utf-8"))))
+            folder = json.loads(path.read_text(encoding="utf-8"))
+            if folder.get("archived_at") and not include_archived:
+                continue
+            records.append(folder_summary(folder))
         except Exception:
             continue
-    records.sort(key=lambda folder: (folder["id"] != DEFAULT_FOLDER_ID, folder.get("created_at", "")))
+    records.sort(
+        key=lambda folder: (
+            bool(folder.get("archived_at")),
+            folder["id"] != DEFAULT_FOLDER_ID,
+            folder.get("created_at", ""),
+        )
+    )
     return records
+
+
+def trace_record(path: Path, root: Path) -> dict:
+    stat = path.stat()
+    return {
+        "path": path.relative_to(root).as_posix(),
+        "size_bytes": stat.st_size,
+        "modified_at": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+        "media_type": mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+    }
+
+
+def list_trace_files(root: Path) -> list[dict]:
+    if not root.is_dir():
+        return []
+    records: list[dict] = []
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            records.append(trace_record(path, root))
+    return records
+
+
+def resolve_trace_file(root: Path, relative_path: str) -> Path:
+    if not relative_path or Path(relative_path).is_absolute():
+        raise HTTPException(status_code=400, detail="Invalid trace path")
+    root_resolved = root.resolve()
+    candidate = (root / relative_path).resolve()
+    try:
+        candidate.relative_to(root_resolved)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid trace path") from exc
+    if not candidate.is_file() or candidate.is_symlink():
+        raise HTTPException(status_code=404, detail="Trace file not found")
+    return candidate
 
 
 def run(command: list[str], accepted: set[int] | None = None) -> subprocess.CompletedProcess[str]:
@@ -463,9 +553,11 @@ def process_job(job_id: str) -> dict:
 
 def create_job_record(file: UploadFile, folder_id: str, process: bool) -> dict:
     try:
-        load_folder(folder_id)
+        folder = load_folder(folder_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Folder not found") from exc
+    if folder.get("archived_at"):
+        raise HTTPException(status_code=409, detail="Archived folders cannot receive documents")
 
     job_id = str(uuid4())
     root = folder_jobs_root(folder_id) / job_id
@@ -563,19 +655,77 @@ def health() -> dict:
     }
 
 
+@app.get("/v1/session")
+def session(request: Request) -> dict:
+    return {
+        "superuser": is_superuser(request),
+        "superuser_configured": bool(SUPERUSER_PASSWORD),
+    }
+
+
+@app.post("/v1/superuser/login")
+def superuser_login(payload: SuperuserLoginPayload) -> JSONResponse:
+    if not SUPERUSER_PASSWORD:
+        raise HTTPException(status_code=503, detail="Superuser password is not configured")
+    if not hmac.compare_digest(payload.password, SUPERUSER_PASSWORD):
+        append_audit("superuser-login-failed")
+        raise HTTPException(status_code=401, detail="Invalid superuser password")
+    token = secrets.token_urlsafe(32)
+    SUPERUSER_SESSIONS[token] = time.time() + SUPERUSER_SESSION_SECONDS
+    response = JSONResponse({"superuser": True})
+    response.set_cookie(
+        SUPERUSER_COOKIE,
+        token,
+        max_age=SUPERUSER_SESSION_SECONDS,
+        httponly=True,
+        samesite="strict",
+        secure=False,
+    )
+    append_audit("superuser-login")
+    return response
+
+
+@app.post("/v1/superuser/logout")
+def superuser_logout(request: Request) -> JSONResponse:
+    token = request.cookies.get(SUPERUSER_COOKIE)
+    if token:
+        SUPERUSER_SESSIONS.pop(token, None)
+    response = JSONResponse({"superuser": False})
+    response.delete_cookie(SUPERUSER_COOKIE)
+    append_audit("superuser-logout")
+    return response
+
+
+@app.get("/v1/superuser/traces")
+def get_all_traces(request: Request) -> list[dict]:
+    require_superuser(request)
+    return list_trace_files(DATA_ROOT)
+
+
+@app.get("/v1/superuser/traces/{trace_path:path}")
+def get_all_trace_file(trace_path: str, request: Request) -> FileResponse:
+    require_superuser(request)
+    path = resolve_trace_file(DATA_ROOT, trace_path)
+    return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream", filename=path.name)
+
+
 @app.get("/v1/formats")
 def formats() -> dict:
     return {"supported_extensions": sorted(SUPPORTED)}
 
 
 @app.get("/v1/folders")
-def get_folders() -> list[dict]:
-    return list_folder_summaries()
+def get_folders(request: Request, include_archived: bool = Query(False)) -> list[dict]:
+    if include_archived:
+        require_superuser(request)
+    return list_folder_summaries(include_archived=include_archived)
 
 
 @app.post("/v1/folders", status_code=201)
 def post_folder(payload: FolderPayload) -> dict:
-    return folder_summary(create_folder_record(payload.name))
+    folder = folder_summary(create_folder_record(payload.name))
+    append_audit("folder-created", folder_id=folder["id"], folder_name=folder["name"])
+    return folder
 
 
 @app.get("/v1/folders/{folder_id}")
@@ -592,8 +742,61 @@ def patch_folder(folder_id: str, payload: FolderPayload) -> dict:
         folder = load_folder(folder_id)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Folder not found") from exc
+    old_name = folder["name"]
     folder["name"] = payload.name.strip()
-    return folder_summary(save_folder(folder))
+    saved = folder_summary(save_folder(folder))
+    append_audit("folder-renamed", folder_id=folder_id, old_name=old_name, new_name=saved["name"])
+    return saved
+
+
+@app.post("/v1/folders/{folder_id}/archive")
+def archive_folder(folder_id: str) -> dict:
+    if folder_id == DEFAULT_FOLDER_ID:
+        raise HTTPException(status_code=409, detail="The Inbox cannot be archived")
+    try:
+        folder = load_folder(folder_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Folder not found") from exc
+    if not folder.get("archived_at"):
+        folder["archived_at"] = now()
+        save_folder(folder)
+        append_audit("folder-archived", folder_id=folder_id, folder_name=folder["name"])
+    return folder_summary(folder)
+
+
+@app.post("/v1/folders/{folder_id}/restore")
+def restore_folder(folder_id: str, request: Request) -> dict:
+    require_superuser(request)
+    try:
+        folder = load_folder(folder_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Folder not found") from exc
+    if folder.get("archived_at"):
+        folder["archived_at"] = None
+        save_folder(folder)
+        append_audit("folder-restored", folder_id=folder_id, folder_name=folder["name"])
+    return folder_summary(folder)
+
+
+@app.delete("/v1/folders/{folder_id}", status_code=204)
+def delete_folder(folder_id: str) -> Response:
+    if folder_id == DEFAULT_FOLDER_ID:
+        raise HTTPException(status_code=409, detail="The Inbox cannot be deleted")
+    try:
+        folder = load_folder(folder_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Folder not found") from exc
+    root = folder_root(folder_id)
+    document_count = len(list_folder_jobs(folder_id, "all"))
+    shutil.rmtree(root)
+    append_audit(
+        "folder-deleted",
+        folder_id=folder_id,
+        folder_name=folder["name"],
+        document_count=document_count,
+        archived_at=folder.get("archived_at"),
+    )
+    return Response(status_code=204)
 
 
 @app.get("/v1/folders/{folder_id}/jobs")
@@ -612,6 +815,12 @@ def post_folder_job(
 
 @app.post("/v1/folders/{folder_id}/process-unprocessed")
 def process_unprocessed(folder_id: str) -> dict:
+    try:
+        folder = load_folder(folder_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Folder not found") from exc
+    if folder.get("archived_at"):
+        raise HTTPException(status_code=409, detail="Archived folders cannot be processed")
     jobs = list_folder_jobs(folder_id, "unprocessed")
     results = [process_job(job["id"]) for job in jobs]
     return {
@@ -661,6 +870,27 @@ def rerun_job(job_id: str) -> dict:
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Job not found") from exc
     return process_job(job_id)
+
+
+@app.get("/v1/jobs/{job_id}/traces")
+def get_job_traces(job_id: str, request: Request) -> list[dict]:
+    require_superuser(request)
+    try:
+        root = job_root(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    return list_trace_files(root)
+
+
+@app.get("/v1/jobs/{job_id}/traces/{trace_path:path}")
+def get_job_trace_file(job_id: str, trace_path: str, request: Request) -> FileResponse:
+    require_superuser(request)
+    try:
+        root = job_root(job_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Job not found") from exc
+    path = resolve_trace_file(root, trace_path)
+    return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream", filename=path.name)
 
 
 @app.get("/v1/jobs/{job_id}/source")

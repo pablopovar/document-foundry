@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import json
+import zipfile
 from pathlib import Path
 
 import httpx
 
-from document_foundry.website_crawler import CrawlLimits, crawl_site
+from document_foundry.website_crawler import CrawlLimits, _zip_tree, crawl_site
 
 
 SITE = "https://example.test"
@@ -112,6 +113,20 @@ def test_preserves_links_discovers_ecosystem_and_maps_corpus(tmp_path: Path) -> 
     assert any(edge["to"] == f"{SITE}/blog/" for edge in graph["edges"])
     assert any(edge["to"] == "https://outside.test/item" and not edge["internal"] for edge in graph["edges"])
 
+    package_manifest = json.loads(
+        (tmp_path / result.package_manifest_path).read_text(encoding="utf-8")
+    )
+    assert package_manifest["package_type"] == "domain-crawl"
+    assert package_manifest["mappings"]["crawl_manifest"] == "crawl-manifest.json"
+    assert package_manifest["mappings"]["pages_catalog"] == "ecosystem/pages.json"
+    assert home.markdown_path in package_manifest["documents"]
+    assert home.source_path in package_manifest["sources"]["pages"]
+
+    pages_catalog = json.loads(
+        (tmp_path / result.pages_catalog_path).read_text(encoding="utf-8")
+    )
+    assert any(page["canonical_url"] == f"{SITE}/blog/post-1" for page in pages_catalog["pages"])
+
 
 def test_sitemap_seeds_unlinked_pages_and_generated_map_exists(tmp_path: Path) -> None:
     routes = {
@@ -205,3 +220,48 @@ def test_html_declared_sitemap_is_followed_and_noindex_markdown_is_excluded(tmp_
     hidden_markdown = list((tmp_path / "markdown/pages").glob("hidden-*.md"))
     assert hidden_markdown == []
     assert any(item["reason"] == "page-noindex" and item["url"] == f"{SITE}/hidden" for item in result.skipped)
+
+
+def test_zip_package_contains_manifests_documents_sources_and_mappings(tmp_path: Path) -> None:
+    routes = {
+        f"{SITE}/robots.txt": (200, "text/plain", "User-agent: *\nAllow: /"),
+        f"{SITE}/sitemap.xml": (404, "text/plain", "missing"),
+        f"{SITE}/sitemap_index.xml": (404, "text/plain", "missing"),
+        f"{SITE}/wp-sitemap.xml": (404, "text/plain", "missing"),
+        f"{SITE}/llms.txt": (200, "text/markdown", "# Example\n\n[Home](/)"),
+        f"{SITE}/llms-full.txt": (404, "text/plain", "missing"),
+        f"{SITE}/ai.txt": (404, "text/plain", "missing"),
+        f"{SITE}/.well-known/ai.txt": (404, "text/plain", "missing"),
+        f"{SITE}/.well-known/security.txt": (404, "text/plain", "missing"),
+        f"{SITE}/": (
+            200,
+            "text/html",
+            "<html><head><title>Home</title></head><body><h1>Home</h1><a href='/about'>About</a></body></html>",
+        ),
+        f"{SITE}/about": (
+            200,
+            "text/html",
+            "<html><head><title>About</title></head><body><main><h1>About</h1></main></body></html>",
+        ),
+    }
+    bundle_root = tmp_path / "bundle"
+    result = crawl_site(
+        f"{SITE}/",
+        bundle_root,
+        limits=limits(),
+        client_factory=client_factory(routes),
+    )
+    archive_path = tmp_path / "corpus.zip"
+    _zip_tree(bundle_root, archive_path)
+
+    with zipfile.ZipFile(archive_path) as archive:
+        names = set(archive.namelist())
+        assert "manifest.json" in names
+        assert "crawl-manifest.json" in names
+        assert "markdown/corpus-sitemap.md" in names
+        assert "markdown/ecosystem-map.md" in names
+        assert "ecosystem/discovery.json" in names
+        assert "ecosystem/link-graph.json" in names
+        assert "ecosystem/pages.json" in names
+        assert set(page.markdown_path for page in result.pages) <= names
+        assert set(page.source_path for page in result.pages) <= names

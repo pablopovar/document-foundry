@@ -171,9 +171,11 @@ class CrawlResult:
     pages: list[PageRecord]
     discovery: list[DiscoveryArtifact]
     skipped: list[dict]
+    package_manifest_path: str
     manifest_path: str
     corpus_sitemap_path: str
     link_graph_path: str
+    pages_catalog_path: str
     ecosystem_map_path: str
 
 
@@ -1114,9 +1116,11 @@ def crawl_site(
         pages=pages,
         discovery=discovery,
         skipped=skipped,
+        package_manifest_path="manifest.json",
         manifest_path="crawl-manifest.json",
         corpus_sitemap_path="markdown/corpus-sitemap.md",
         link_graph_path="ecosystem/link-graph.json",
+        pages_catalog_path="ecosystem/pages.json",
         ecosystem_map_path="markdown/ecosystem-map.md",
     )
 
@@ -1152,6 +1156,22 @@ def crawl_site(
         ],
     }
     (output_root / result.link_graph_path).write_text(json.dumps(graph, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    pages_catalog = {
+        "format": "document-foundry-pages-v1",
+        "crawl_id": crawl_id,
+        "start_url": start_url,
+        "pages": [
+            {
+                **{key: value for key, value in asdict(page).items() if key != "outbound_links"},
+                "outbound_links": [asdict(link) for link in page.outbound_links],
+            }
+            for page in pages
+        ],
+    }
+    (output_root / result.pages_catalog_path).write_text(
+        json.dumps(pages_catalog, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     (ecosystem_dir / "discovery.json").write_text(
         json.dumps([asdict(item) for item in discovery], indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
@@ -1169,6 +1189,7 @@ def crawl_site(
         "artifacts": {
             "corpus_sitemap": result.corpus_sitemap_path,
             "link_graph": result.link_graph_path,
+            "pages_catalog": result.pages_catalog_path,
             "ecosystem_map": result.ecosystem_map_path,
             "discovery": "ecosystem/discovery.json",
         },
@@ -1182,6 +1203,43 @@ def crawl_site(
         "skipped": skipped,
     }
     (output_root / result.manifest_path).write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    discovery_sources = sorted(
+        item.saved_path for item in discovery if item.saved_path
+    )
+    page_sources = sorted(page.source_path for page in pages)
+    page_documents = sorted(page.markdown_path for page in pages)
+    package_manifest = {
+        "format": "document-foundry-package-v1",
+        "package_type": "domain-crawl",
+        "crawl_id": crawl_id,
+        "requested_url": start_url,
+        "delivery_mode": "non-persistent-system-to-system",
+        "summary": {
+            "stop_reason": stop_reason,
+            "accepted_pages": len(pages),
+            "skipped_pages": len(skipped),
+            "discovery_artifacts": len(discovery_sources),
+            "total_bytes_retrieved": total_bytes,
+        },
+        "mappings": {
+            "crawl_manifest": result.manifest_path,
+            "corpus_sitemap": result.corpus_sitemap_path,
+            "ecosystem_map": result.ecosystem_map_path,
+            "link_graph": result.link_graph_path,
+            "pages_catalog": result.pages_catalog_path,
+            "discovery_catalog": "ecosystem/discovery.json",
+        },
+        "documents": page_documents,
+        "sources": {
+            "pages": page_sources,
+            "discovery": discovery_sources,
+        },
+    }
+    (output_root / result.package_manifest_path).write_text(
+        json.dumps(package_manifest, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
     return result
 
 

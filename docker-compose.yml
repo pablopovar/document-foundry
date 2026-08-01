@@ -3,13 +3,15 @@ services:
     build:
       context: .
     image: document-foundry:local
-    restart: unless-stopped
+#    restart: unless-stopped
+    env_file:
+      - .env
     user: "${DOCUMENT_FOUNDRY_UID:-1000}:${DOCUMENT_FOUNDRY_GID:-1000}"
     environment:
       DOCUMENT_FOUNDRY_DATA_ROOT: /app/data
       DOCUMENT_FOUNDRY_MAX_UPLOAD_BYTES: "${DOCUMENT_FOUNDRY_MAX_UPLOAD_BYTES:-104857600}"
     ports:
-      - "3500:3500"
+      - "${DOCUMENT_FOUNDRY_PORT:-3500}:3500"
     volumes:
       - ./data:/app/data
     healthcheck:

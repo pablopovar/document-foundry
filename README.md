@@ -6,7 +6,7 @@ The first working path is PDF to Markdown. It also accepts DOCX, HTML, Markdown,
 
 ## Website crawling
 
-The non-persistent system-to-system crawl endpoint accepts a website URL and returns a ZIP corpus. The temporary crawl directory is removed after the response completes.
+The non-persistent system-to-system crawl endpoint accepts a domain URL and returns one complete ZIP handoff package. Document Foundry performs the bounded crawl, packages everything it retrieved and derived, serves the ZIP, and removes its temporary crawl directory after the response completes.
 
 ```bash
 curl -sS \
@@ -16,25 +16,32 @@ curl -sS \
   http://127.0.0.1:3500/v1/crawl
 ```
 
-The returned corpus contains:
+The returned package contains:
 
 ```text
+manifest.json
+crawl-manifest.json
+
 markdown/
 ├── corpus-sitemap.md
 ├── ecosystem-map.md
 └── pages/*.md
+
 sources/
 ├── discovery/*
 └── pages/*.html
+
 ecosystem/
 ├── discovery.json
-└── link-graph.json
-crawl-manifest.json
+├── link-graph.json
+└── pages.json
 ```
 
-The crawler preserves headings, lists, tables, internal and external Markdown links, and raw HTML sources. It maps inbound and outbound document relationships and generates a corpus sitemap even when the domain publishes no sitemap.
+`manifest.json` is the package inventory and handoff contract. `crawl-manifest.json` records the crawl operation, limits, outcomes, skipped URLs, page metadata, provenance, and artifact paths.
 
-Discovery probes include `robots.txt`, common sitemap locations and sitemap declarations, `llms.txt`, `llms-full.txt`, `ai.txt`, `/.well-known/ai.txt`, and `/.well-known/security.txt`. Emerging files are retained and reported without assuming a single standardized meaning.
+The crawler preserves headings, lists, tables, internal and external Markdown links, raw HTML sources, and inbound/outbound document relationships. It generates a corpus sitemap even when the domain publishes no sitemap.
+
+Discovery probes include `robots.txt`, common sitemap locations and sitemap declarations, `llms.txt`, `llms-full.txt`, `ai.txt`, `/.well-known/ai.txt`, and `/.well-known/security.txt`. Emerging files are retained and reported without assigning unsupported semantics.
 
 ## Dashboard
 
